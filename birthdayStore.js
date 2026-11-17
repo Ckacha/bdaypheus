@@ -38,8 +38,10 @@ function getActive(birthdayUserId) {
 
 function set(birthdayUserId, { date, inviterId, destChannelId, message }) {
   const existing = birthdays[birthdayUserId];
-  const invites = existing && existing.inviterId === inviterId ? existing.invites || {} : {};
-  birthdays[birthdayUserId] = { date, inviterId, destChannelId, message, invites, createdAt: Date.now() };
+  const sameCard = existing && existing.inviterId === inviterId;
+  const invites = sameCard ? existing.invites || {} : {};
+  const lastCallSent = sameCard && existing.date === date ? Boolean(existing.lastCallSent) : false;
+  birthdays[birthdayUserId] = { date, inviterId, destChannelId, message, invites, lastCallSent, createdAt: Date.now() };
   save();
 }
 
@@ -74,4 +76,27 @@ function getActiveByInviter(inviterId) {
     .filter((entry) => entry.record);
 }
 
-module.exports = { getActive, getActiveByInviter, set, addInvites, markResponse, statusOf, todayString };
+function getAllActive() {
+  return Object.keys(birthdays)
+    .map((birthdayUserId) => ({ birthdayUserId, record: getActive(birthdayUserId) }))
+    .filter((entry) => entry.record);
+}
+
+function markLastCallSent(birthdayUserId) {
+  const record = birthdays[birthdayUserId];
+  if (!record) return;
+  record.lastCallSent = true;
+  save();
+}
+
+module.exports = {
+  getActive,
+  getActiveByInviter,
+  getAllActive,
+  set,
+  addInvites,
+  markResponse,
+  markLastCallSent,
+  statusOf,
+  todayString,
+};

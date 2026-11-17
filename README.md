@@ -28,6 +28,13 @@ If it is down, dm [@iamalive](https://hackclub.slack.com/team/U0828FYS2UC) on sl
 /send-reminders [@birthday person]
     Same thing, but skips the list and goes straight to that birthday person's card
 
+## Automatic last-call reminder
+
+The day before the birthday, everyone who was invited gets a DM saying there's only one day left to sign the card.
+People who accepted get a link to the planning channel; people who never answered get a link to their original invite.
+People who declined aren't messaged. The person who sent the invites gets a summary.
+It goes out once, at or after `LAST_CALL_HOUR` (server-local, default 9).
+
 ## Private channels
 
 Becuase adding a bot literally named Bdaypheus would be pretty sus to a person's personal channel, and getting admins perms would be annoying, 

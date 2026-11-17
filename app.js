@@ -1320,7 +1320,7 @@ async function displayName(client, userId) {
   }
 }
 
-async function sendRemindersFor(client, inviterId, birthdayUserId, record) {
+async function syncAcceptedFromChannel(birthdayUserId, record) {
   try {
     const destMembers = new Set(await getChannelMembers(botClient, record.destChannelId));
     for (const userId of Object.keys(record.invites || {})) {
@@ -1330,6 +1330,20 @@ async function sendRemindersFor(client, inviterId, birthdayUserId, record) {
     }
   } catch (err) {
   }
+}
+
+async function invitePermalink(client, invite) {
+  if (!invite || !invite.channel || !invite.ts) return null;
+  try {
+    const { permalink } = await client.chat.getPermalink({ channel: invite.channel, message_ts: invite.ts });
+    return permalink;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function sendRemindersFor(client, inviterId, birthdayUserId, record) {
+  await syncAcceptedFromChannel(birthdayUserId, record);
 
   const pending = pendingInvitees(record);
   if (!pending.length) {
@@ -1343,14 +1357,7 @@ async function sendRemindersFor(client, inviterId, birthdayUserId, record) {
   let sentCount = 0;
   const failures = [];
   for (const userId of pending) {
-    const invite = record.invites[userId];
-    let permalink = null;
-    if (invite && invite.channel && invite.ts) {
-      try {
-        ({ permalink } = await client.chat.getPermalink({ channel: invite.channel, message_ts: invite.ts }));
-      } catch (err) {
-      }
-    }
+    const permalink = await invitePermalink(client, record.invites[userId]);
 
     const text =
       "Hey, it looks like you haven't responded to the initial invite, please do!" +
@@ -1375,6 +1382,81 @@ async function sendRemindersFor(client, inviterId, birthdayUserId, record) {
     channel: inviterId,
     text: lines.join('\n'),
   });
+}
+
+const LAST_CALL_HOUR = Number(process.env.LAST_CALL_HOUR || 9); 
+const LAST_CALL_CHECK_MS = 60 * 60 * 1000;
+
+function dayBefore(date) {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+async function sendLastCallFor(birthdayUserId, record) {
+  await syncAcceptedFromChannel(birthdayUserId, record);
+
+  let sentCount = 0;
+  const failures = [];
+  for (const userId of Object.keys(record.invites || {})) {
+    const invite = record.invites[userId];
+    const status = birthdayStore.statusOf(invite);
+    if (status === 'declined') continue;
+
+    let text;
+    if (status === 'accepted') {
+      text =
+        `:alarm_clock: Only one day left until <@${birthdayUserId}>'s birthday! ` +
+        `Sign the card now if you haven't yet: <#${record.destChannelId}>`;
+    } else {
+      const permalink = await invitePermalink(botClient, invite);
+      text =
+        `:alarm_clock: Only one day left until <@${birthdayUserId}>'s birthday! ` +
+        "You haven't answered the card invite yet, sign the card now!" +
+        (permalink ? `\n${permalink}` : '');
+    }
+
+    try {
+      const im = await botClient.conversations.open({ users: userId });
+      await botClient.chat.postMessage({ channel: im.channel.id, text, unfurl_links: true });
+      sentCount += 1;
+    } catch (err) {
+      failures.push(userId);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+
+  birthdayStore.markLastCallSent(birthdayUserId);
+
+  const lines = [
+    `:alarm_clock: <@${birthdayUserId}>'s birthday is tomorrow, so I sent a last-call reminder to ${sentCount} ` +
+      `${sentCount === 1 ? 'person' : 'people'} to sign the card.`,
+  ];
+  if (failures.length) lines.push(`Couldn't DM: ${failures.map((id) => `<@${id}>`).join(', ')}`);
+  try {
+    await botClient.chat.postMessage({ channel: record.inviterId, text: lines.join('\n') });
+  } catch (err) {
+  }
+}
+
+let lastCallRunning = false;
+async function runLastCallCheck() {
+  if (lastCallRunning) return;
+  lastCallRunning = true;
+  try {
+    if (new Date().getHours() < LAST_CALL_HOUR) return;
+    const today = birthdayStore.todayString();
+    for (const { birthdayUserId, record } of birthdayStore.getAllActive()) {
+      if (record.lastCallSent || dayBefore(record.date) !== today) continue;
+      try {
+        await sendLastCallFor(birthdayUserId, record);
+      } catch (err) {
+        await notifyAdmin("Couldn't send day-before reminders", record.inviterId, errorDetail(err));
+      }
+    }
+  } finally {
+    lastCallRunning = false;
+  }
 }
 
 async function reminderPickerModal(client, active) {
@@ -1877,4 +1959,9 @@ app.event('app_mention', async ({ event, client }) => {
 
   await app.start();
   console.log('bday-bot is running (Socket Mode)');
+
+  runLastCallCheck().catch((err) => console.error('last call check failed', err));
+  setInterval(() => {
+    runLastCallCheck().catch((err) => console.error('last call check failed', err));
+  }, LAST_CALL_CHECK_MS);
 })();
