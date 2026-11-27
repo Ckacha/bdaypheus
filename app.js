@@ -1827,7 +1827,154 @@ async function handleBdayConfirm({ ack, view, client, body }) {
   }
 
   const message = isEmptyMessage(messageInput) ? defaultMessage(birthdayUserId, inviterId) : messageInput;
+  const job = {
+    inviterId, birthdayUserId, birthdayDate, destChannelId, sourceChannelId, createdChannel, toMessage, message,
+  };
 
+  if (toMessage.length > APPROVAL_THRESHOLD && inviterId !== ADMIN_SLACK_USER_ID) {
+    await requestApproval(client, job);
+    return;
+  }
+
+  await sendInvitesAndReport(client, job);
+}
+
+const APPROVAL_THRESHOLD = 100;
+const pendingApprovals = new Map();
+
+function pendingApprovalFor(birthdayUserId) {
+  for (const job of pendingApprovals.values()) {
+    if (job.birthdayUserId === birthdayUserId) return job;
+  }
+  return null;
+}
+
+async function requestApproval(client, job) {
+  const { inviterId, birthdayUserId, sourceChannelId, destChannelId, toMessage } = job;
+
+  if (!ADMIN_SLACK_USER_ID) {
+    await client.chat.postMessage({
+      channel: inviterId,
+      text:
+        `That would DM ${toMessage.length} people, and anything over ${APPROVAL_THRESHOLD} needs the bot admin to ` +
+        "approve it. There's no admin set up, so I didn't send anything. Try a smaller channel or pick people by hand.",
+    });
+    return;
+  }
+
+  if (pendingApprovalFor(birthdayUserId)) {
+    await client.chat.postMessage({
+      channel: inviterId,
+      text: `Invites for <@${birthdayUserId}>'s birthday are already waiting for approval. I'll DM you once they're approved or denied.`,
+    });
+    return;
+  }
+
+  const approvalId = crypto.randomUUID();
+  pendingApprovals.set(approvalId, job);
+
+  try {
+    await client.chat.postMessage({
+      channel: ADMIN_SLACK_USER_ID,
+      text: `Approve a big send? <@${inviterId}> wants to DM ${toMessage.length} people.`,
+      blocks: [
+        {
+          type: 'section',
+          text: {
+            type: 'mrkdwn',
+            text:
+              `:raised_hand: *Big send needs your OK*\n<@${inviterId}> wants to DM *${toMessage.length} people* ` +
+              `from <#${sourceChannelId}> for <@${birthdayUserId}>'s birthday.\nPlanning channel: <#${destChannelId}>`,
+          },
+        },
+        {
+          type: 'actions',
+          elements: [
+            { type: 'button', text: { type: 'plain_text', text: 'Approve' }, style: 'primary', action_id: 'big_send_approve', value: approvalId },
+            { type: 'button', text: { type: 'plain_text', text: 'Deny' }, style: 'danger', action_id: 'big_send_deny', value: approvalId },
+          ],
+        },
+      ],
+    });
+  } catch (err) {
+    pendingApprovals.delete(approvalId);
+    await reportError(inviterId, "Couldn't ask the admin to approve this big send, so nothing was sent", err);
+    return;
+  }
+
+  await client.chat.postMessage({
+    channel: inviterId,
+    text:
+      `That's ${toMessage.length} people, which is a lot! Sends over ${APPROVAL_THRESHOLD} people need the bot admin ` +
+      `(<@${ADMIN_SLACK_USER_ID}>) to approve them first. I'll DM you when they do.`,
+  });
+}
+
+async function resolveApproval({ ack, body, client, action }, approved) {
+  await ack();
+  if (body.user.id !== ADMIN_SLACK_USER_ID) return;
+
+  const job = pendingApprovals.get(action.value);
+  const updateAdminMessage = (text) =>
+    client.chat.update({ channel: body.channel.id, ts: body.message.ts, text, blocks: [] });
+
+  if (!job) {
+    await updateAdminMessage(':hourglass: This request already got handled, or expired when the bot restarted.');
+    return;
+  }
+  pendingApprovals.delete(action.value);
+
+  const { inviterId, birthdayUserId, toMessage } = job;
+  const who = `<@${inviterId}>'s send to ${toMessage.length} people for <@${birthdayUserId}>'s birthday`;
+
+  if (!approved) {
+    await updateAdminMessage(`:no_entry: Denied ${who}.`);
+    await client.chat.postMessage({
+      channel: inviterId,
+      text:
+        `The bot admin didn't approve sending invites to ${toMessage.length} people for <@${birthdayUserId}>'s ` +
+        'birthday, so nothing was sent. Try a smaller channel, or pick people by hand in "People to invite".',
+    });
+    return;
+  }
+
+  const existing = birthdayStore.getActive(birthdayUserId);
+  if (existing && existing.inviterId !== inviterId) {
+    await updateAdminMessage(`:warning: Skipped ${who}: <@${existing.inviterId}> started that card while it was waiting.`);
+    await client.chat.postMessage({
+      channel: inviterId,
+      text: `<@${existing.inviterId}> already sent invites for <@${birthdayUserId}>'s birthday while yours was waiting, so I didn't send yours.`,
+    });
+    return;
+  }
+
+  if (sendsInFlight.has(birthdayUserId)) {
+    pendingApprovals.set(action.value, job);
+    await client.chat.postEphemeral({
+      channel: body.channel.id,
+      user: body.user.id,
+      text: "Another send for that birthday is still running. Try Approve again in a minute.",
+    });
+    return;
+  }
+
+  await updateAdminMessage(`:white_check_mark: Approved ${who}. Sending now.`);
+  sendsInFlight.add(birthdayUserId);
+  try {
+    const alreadyInvited = existing ? existing.invites || {} : {};
+    await sendInvitesAndReport(client, { ...job, toMessage: toMessage.filter((id) => !alreadyInvited[id]) });
+  } finally {
+    sendsInFlight.delete(birthdayUserId);
+  }
+}
+
+app.action('big_send_approve', (args) => resolveApproval(args, true));
+app.action('big_send_deny', (args) => resolveApproval(args, false));
+
+async function sendInvitesAndReport(
+  client,
+  { inviterId, birthdayUserId, birthdayDate, destChannelId, sourceChannelId, createdChannel, toMessage, message }
+) {
   const buttonValue = JSON.stringify({
     dest: destChannelId,
     bday: birthdayUserId,
